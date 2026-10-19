@@ -41,6 +41,29 @@ from socketserver import ThreadingMixIn
 # ============================================================
 SUPER_AGENT_HOST = "127.0.0.1"
 SUPER_AGENT_PORT = 4397
+
+
+def _detect_sa_port():
+    """启动时自动探测 super-agent 实际监听端口。
+    super-agent 版本更新/重启后本地 API 端口可能变化（如 4397→4398），
+    依次探测候选端口，取第一个 /health 返回 200 的；全部失败则回退默认 4397。"""
+    for port in (4397, 4398, 4399, 4400):
+        try:
+            conn = http.client.HTTPConnection(SUPER_AGENT_HOST, port, timeout=2)
+            conn.request("GET", "/health")
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            if resp.status == 200:
+                if port != 4397:
+                    print(f"[INFO] 探测到 super-agent 端口为 {port}（非默认 4397），已自动切换", file=sys.stderr)
+                return port
+        except Exception:
+            continue
+    return 4397
+
+
+SUPER_AGENT_PORT = _detect_sa_port()
 SUPER_AGENT_BASE = f"http://{SUPER_AGENT_HOST}:{SUPER_AGENT_PORT}"
 SIGN_VERSION = "local-v1"
 DEFAULT_DIRECTORY = os.path.expanduser("~/.local/share/TeleAgent/TeleAgent的工作空间")
@@ -69,6 +92,89 @@ def get_default_model_parts():
     """获取默认模型的provider和model部分"""
     with _default_model_lock:
         return _dynamic_default_provider, _dynamic_default_model
+
+# ============================================================
+# 自动兜底切换（积分耗尽 → 本地模型）
+# 2026-09-29 准哥需求：缺省调用遇到"用户额度不足"时自动切到本地模型
+# ============================================================
+# 付费/积分制 provider（遇到额度不足错误时自动降级）
+PAID_PROVIDERS = ("NewApi", "mimo-token-plan")
+# 兜底模型（本地免费模型，准哥指定 qwen3.8-27b）
+FALLBACK_PROVIDER = "mlx-local"
+FALLBACK_MODEL = "/Users/lizhun/Desktop/星小辰工作空间/models/mlx-lm/Qwen3.8-27B-4bit"
+FALLBACK_MODEL_NAME = f"{FALLBACK_PROVIDER}/{FALLBACK_MODEL}"
+# 积分耗尽后，本地兜底生效多长时间后自动重新探测主模型（秒）
+CREDIT_RECOVERY_TTL = 1800
+
+# 模型健康状态: model_name -> {"status": "ok"/"credit_exhausted", "since": ts, "last_error": str}
+_model_health = {}
+_model_health_lock = threading.Lock()
+
+
+def _model_status(model_name):
+    """查询模型健康状态；credit_exhausted 超过 TTL 自动恢复为 ok（重新探测）"""
+    with _model_health_lock:
+        h = _model_health.get(model_name)
+        if not h or h.get("status") != "credit_exhausted":
+            return "ok"
+        if time.time() - h.get("since", 0) > CREDIT_RECOVERY_TTL:
+            del _model_health[model_name]
+            return "ok"
+        return "credit_exhausted"
+
+
+def _mark_credit_exhausted(model_name, err_text):
+    """标记模型积分耗尽"""
+    with _model_health_lock:
+        _model_health[model_name] = {
+            "status": "credit_exhausted",
+            "since": time.time(),
+            "last_error": (err_text or "")[:300],
+        }
+
+
+def _mark_model_ok(model_name):
+    """清除模型健康状态（手动恢复）"""
+    with _model_health_lock:
+        _model_health.pop(model_name, None)
+
+
+def _is_credit_error(err):
+    """判断错误是否为积分/额度耗尽类错误（兼容 dict 与字符串）"""
+    text = ""
+    if isinstance(err, dict):
+        data = err.get("data", {})
+        if isinstance(data, dict):
+            text += " ".join(str(v) for v in data.values())
+        elif data:
+            text += str(data)
+        text += " " + str(err.get("message", "")) + " " + str(err.get("name", ""))
+    else:
+        text = str(err)
+    low = text.lower()
+    keywords = [
+        "402", "payment required", "额度不足", "余额不足", "积分",
+        "quota", "insufficient", "credit", "balance", "欠费", "5005",
+        "额度", "over balance", "not enough",
+    ]
+    return any(k in low for k in keywords)
+
+
+def _is_paid_model(model_name):
+    """该模型是否属于付费/积分 provider（可能触发额度耗尽）"""
+    prov = model_name.split("/", 1)[0] if "/" in model_name else model_name
+    return prov in PAID_PROVIDERS
+
+
+def get_auto_fallback(provider_id, model_id):
+    """前置健康检查：主模型若处于积分耗尽状态，直接替换为本地兜底模型。
+    返回 (provider_id, model_id, used_fallback)。"""
+    cur = f"{provider_id}/{model_id}"
+    if _is_paid_model(cur) and _model_status(cur) == "credit_exhausted":
+        print(f"[AUTO-FALLBACK] {cur} 积分耗尽状态，直接使用本地兜底模型 {FALLBACK_MODEL_NAME}",
+              file=sys.stderr, flush=True)
+        return FALLBACK_PROVIDER, FALLBACK_MODEL, True
+    return provider_id, model_id, False
 
 # Session key 缓存
 _cached_session_key = None
@@ -250,7 +356,7 @@ def _now_date_time():
     return now.strftime("%Y-%m-%d"), now.strftime("%H:%M")
 
 
-def build_source_session_title(source_tag, caller_name, raw_title):
+def build_source_session_title(source_tag, caller_name, raw_title, caller_pid=None):
     """构造带来源标识的会话标题，使 TeleAgent 会话名体现调用来源。
 
     标题格式（均按「来源|日期|时间」三段或已有业务标题保留）：
@@ -259,7 +365,7 @@ def build_source_session_title(source_tag, caller_name, raw_title):
       - 机器人预热：  Reachy Mini预热|日期|时间
       - 机器人视觉：  Reachy Mini视觉|日期|时间
       - AI工厂：      AI工厂|日期|时间
-      - 脚本：        脚本|调用进程|日期|时间
+      - 脚本：        脚本|调用进程|PID|日期|时间（按进程隔离，避免并发串号）
       - curl：        curl|日期|时间
       - 子智能体/Node/面板测试：原样保留
     """
@@ -296,6 +402,10 @@ def build_source_session_title(source_tag, caller_name, raw_title):
     # 预热/视觉/AI工厂/脚本/curl/Node：统一用「显示名[|调用方]|日期|时间」
     if source_tag in _DT_SOURCES:
         if source_tag in ("脚本", "curl", "Node") and caller_name and caller_name not in ("未知", "未知进程", "8088代理自身") and caller_name != source_tag:
+            # 脚本类来源按调用进程隔离（标题含 PID）：同一天内不同脚本进程互不共用会话，
+            # 避免并发写入同一 super-agent 会话导致响应串号（如 AI 摘要张冠李戴）。
+            if caller_pid:
+                return f"{first}|{caller_name}|{caller_pid}|{dt_suffix}"
             return f"{first}|{caller_name}|{dt_suffix}"
         return f"{first}|{dt_suffix}"
 
@@ -1798,6 +1908,8 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             self._handle_api_stats()
         elif path == "/api/default-model":
             self._handle_api_default_model()
+        elif path == "/api/auto-fallback":
+            self._handle_api_auto_fallback()
         elif path == "/api/permission/reply":
             self._handle_permission_reply()
         elif path == "/api/permission/pending":
@@ -1815,6 +1927,8 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             self._handle_api_test()
         elif path == "/api/default-model":
             self._handle_api_default_model()
+        elif path == "/api/auto-fallback":
+            self._handle_api_auto_fallback()
         elif path == "/api/permission/reply":
             self._handle_permission_reply()
         elif path == "/api/permission/inject":
@@ -1958,6 +2072,73 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             })
         else:
             self._send_json(500, {"error": "Failed to set default model"})
+
+    def _handle_api_auto_fallback(self):
+        """自动兜底切换管理：查看状态 / 手动重置 / 手动切换兜底模型"""
+        global FALLBACK_PROVIDER, FALLBACK_MODEL, FALLBACK_MODEL_NAME
+        # GET：返回当前兜底配置与健康状态
+        if self.command == "GET":
+            with _model_health_lock:
+                health = {
+                    k: {"status": v.get("status"), "since": v.get("since"),
+                        "last_error": v.get("last_error", "")[:200]}
+                    for k, v in _model_health.items()
+                }
+            self._send_json(200, {
+                "enabled": True,
+                "fallback_model": FALLBACK_MODEL_NAME,
+                "paid_providers": list(PAID_PROVIDERS),
+                "default_model": get_default_model(),
+                "recovery_ttl_seconds": CREDIT_RECOVERY_TTL,
+                "health": health,
+            })
+            return
+
+        # POST：手动恢复 / 手动切换兜底模型
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_length)
+            req_data = json.loads(body)
+        except:
+            self._send_json(400, {"error": "Invalid JSON"})
+            return
+
+        action = req_data.get("action", "")
+        if action == "reset":
+            # 清除所有健康状态，立即恢复主模型探测
+            with _model_health_lock:
+                cleared = list(_model_health.keys())
+                _model_health.clear()
+            self._send_json(200, {
+                "success": True,
+                "message": f"已重置 {len(cleared)} 个模型健康状态",
+                "cleared": cleared,
+            })
+            return
+
+        if action == "set_fallback":
+            # 手动指定兜底模型（provider/model）
+            model = req_data.get("model", "")
+            if not model or "/" not in model:
+                self._send_json(400, {"error": "model 需为 Provider/Model 格式"})
+                return
+            FALLBACK_PROVIDER, FALLBACK_MODEL = model.split("/", 1)
+            FALLBACK_MODEL_NAME = f"{FALLBACK_PROVIDER}/{FALLBACK_MODEL}"
+            self._send_json(200, {
+                "success": True,
+                "fallback_model": FALLBACK_MODEL_NAME,
+                "message": f"兜底模型已更改为 {FALLBACK_MODEL_NAME}",
+            })
+            return
+
+        if action == "mark_exhausted":
+            # 手动标记某模型积分耗尽（强制走兜底）
+            model = req_data.get("model", get_default_model())
+            _mark_credit_exhausted(model, req_data.get("error", "manual"))
+            self._send_json(200, {"success": True, "marked": model})
+            return
+
+        self._send_json(400, {"error": "action 仅支持 reset / set_fallback / mark_exhausted"})
 
     def _handle_api_test(self):
         try:
@@ -2250,6 +2431,11 @@ class OpenAIHandler(BaseHTTPRequestHandler):
         else:
             provider_id, model_id = get_default_model_parts()
 
+        # 自动兜底：主模型处于积分耗尽状态时，直接切换本地模型（缺省调用不白等失败）
+        requested_model = f"{provider_id}/{model_id}"
+        provider_id, model_id, _fb_used = get_auto_fallback(provider_id, model_id)
+        auto_fallback_used = _fb_used
+
         # 生成请求 ID
         request_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
@@ -2340,7 +2526,7 @@ class OpenAIHandler(BaseHTTPRequestHandler):
         # ===== 构造带来源前缀的会话标题 =====
         # 未传标题时来源前缀（脚本/curl/预热/子智能体）直接体现到会话名；
         # 原始标题已含来源（企微/QQ/密信等）则原样保留。
-        session_title = build_source_session_title(source_tag, caller_name, raw_session_title)
+        session_title = build_source_session_title(source_tag, caller_name, raw_session_title, caller_pid)
 
         # 创建会话（带标题时按标题复用，避免机器人一句话开一个会话）
         session_id, session_reused = get_or_create_session(
@@ -2381,6 +2567,7 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             "duration_ms": 0,
             "tokens": None,
             "error": None,
+            "auto_fallback": f"{requested_model} → {provider_id}/{model_id}" if auto_fallback_used else None,
         }
         log_request(log_entry)
         start_time = time.time()
@@ -2568,10 +2755,34 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             update_stats(model=model_name, streaming=True, tokens=listener_tokens)
             log_request_to_disk(log_entry)
 
+        # 自动兜底重试标志（防重复）
+        fallback_attempted = False
+
         def send_error(err):
-            nonlocal has_error
+            nonlocal has_error, provider_id, model_id, model_name, fallback_attempted
             has_error = True
             err_msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+
+            # ===== 自动兜底：积分耗尽且尚未输出任何内容 → 切本地模型重试 =====
+            if (not first_chunk_sent and not _buffer and not fallback_attempted
+                    and not log_entry.get("auto_fallback")
+                    and _is_paid_model(model_name) and _is_credit_error(err)):
+                fallback_attempted = True
+                original_model = model_name
+                _mark_credit_exhausted(model_name, err_msg)
+                provider_id, model_id = FALLBACK_PROVIDER, FALLBACK_MODEL
+                model_name = f"{provider_id}/{model_id}"
+                log_entry["auto_fallback"] = f"{original_model} 积分耗尽 → {model_name}"
+                print(f"[AUTO-FALLBACK] 流式请求 {original_model} 积分耗尽，切换本地模型 {model_name} 重试",
+                      file=sys.stderr, flush=True)
+                # 当前 listener 仍在监听事件流，直接重发 prompt，原 listener 会收到兜底模型的响应
+                ok = send_prompt_async(session_id, messages, DEFAULT_DIRECTORY,
+                                       provider_id, model_id, tools=tools,
+                                       session_reused=session_reused)
+                if not ok:
+                    send_error({"message": "Failed to send prompt (fallback)"})
+                return
+
             error_chunk = {
                 "id": request_id, "object": "chat.completion.chunk",
                 "created": created, "model": model_name,
@@ -2629,25 +2840,34 @@ class OpenAIHandler(BaseHTTPRequestHandler):
     def _handle_non_streaming_logged(self, session_id, messages, request_id, created,
                                       provider_id, model_id, log_entry, start_time,
                                       tools=None, session_reused=False):
-        """非流式响应（带日志），支持 tool call 解析"""
+        """非流式响应（支持 tool call 解析），积分耗尽时自动切换到本地模型重试"""
         model_name = f"{provider_id}/{model_id}"
-        confirmations = []
-        listener = StreamingSSEListener(
-            session_id, on_delta=lambda t: None, on_complete=lambda: None,
-            on_error=lambda e: None, timeout=600
-        )
-        listener.on_confirmation = lambda cid, ctype, desc, tool: confirmations.append(
-            {"id": cid, "type": ctype, "description": desc, "tool": tool, "session_id": session_id}
-        )
-        sse_thread = threading.Thread(target=listener.listen)
-        sse_thread.daemon = True
-        sse_thread.start()
-        time.sleep(0.5)
 
-        success = send_prompt_async(session_id, messages, DEFAULT_DIRECTORY,
-                                     provider_id, model_id, tools=tools,
-                                     session_reused=session_reused)
-        if not success:
+        def _run_once(p, m):
+            """运行一次 prompt 并收集结果，返回 (send_ok, text, error, tokens, confirmations)"""
+            confs = []
+            listener = StreamingSSEListener(
+                session_id, on_delta=lambda t: None, on_complete=lambda: None,
+                on_error=lambda e: None, timeout=600
+            )
+            listener.on_confirmation = lambda cid, ctype, desc, tool: confs.append(
+                {"id": cid, "type": ctype, "description": desc, "tool": tool, "session_id": session_id}
+            )
+            sse_thread = threading.Thread(target=listener.listen)
+            sse_thread.daemon = True
+            sse_thread.start()
+            time.sleep(0.5)
+
+            ok = send_prompt_async(session_id, messages, DEFAULT_DIRECTORY,
+                                   p, m, tools=tools, session_reused=session_reused)
+            if not ok:
+                return False, "", {"message": "Failed to send prompt"}, None, confs
+            sse_thread.join(timeout=600)
+            return True, listener.get_full_text(), listener.error, listener.tokens, confs
+
+        send_ok, text, error, tokens, confirmations = _run_once(provider_id, model_id)
+
+        if not send_ok:
             self._send_json(500, {"error": {"message": "Failed to send prompt", "type": "server_error"}})
             log_entry["status"] = "error"
             log_entry["error"] = "Failed to send prompt"
@@ -2656,10 +2876,25 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             log_request_to_disk(log_entry)
             return
 
-        sse_thread.join(timeout=600)
-        text = listener.get_full_text()
-        error = listener.error
-        tokens = listener.tokens
+        # ===== 自动兜底：主模型积分耗尽 → 本地模型重试一次 =====
+        if (error and not confirmations and not log_entry.get("auto_fallback")
+                and _is_paid_model(model_name) and _is_credit_error(error)):
+            original_model = model_name
+            _mark_credit_exhausted(model_name, str(error.get("message", str(error))))
+            provider_id, model_id = FALLBACK_PROVIDER, FALLBACK_MODEL
+            model_name = f"{provider_id}/{model_id}"
+            log_entry["auto_fallback"] = f"{original_model} 积分耗尽 → {model_name}"
+            print(f"[AUTO-FALLBACK] 非流式请求 {original_model} 积分耗尽，切换本地模型 {model_name} 重试",
+                  file=sys.stderr, flush=True)
+            send_ok, text, error, tokens, confirmations = _run_once(provider_id, model_id)
+            if not send_ok:
+                self._send_json(500, {"error": {"message": "Failed to send prompt (fallback)", "type": "server_error"}})
+                log_entry["status"] = "error"
+                log_entry["error"] = "Failed to send prompt (fallback)"
+                log_entry["duration_ms"] = int((time.time() - start_time) * 1000)
+                update_stats(model=model_name, error=True)
+                log_request_to_disk(log_entry)
+                return
 
         # 若期间出现了待确认请求（权限/问题），说明会话在等待用户确认，不算超时错误
         if confirmations:
@@ -3013,6 +3248,20 @@ button.ghost:hover{background:var(--dim)}
     <div id="defaultModelStatus" style="margin-top:8px"></div>
   </div>
   <div class="card">
+    <div class="card-title">自动兜底切换（积分耗尽 → 本地模型）</div>
+    <div style="margin-bottom:12px">
+      <div style="color:var(--dim);font-size:12px;line-height:1.7">
+        当默认模型（NewApi 等积分制）返回"用户额度不足/402"时，代理自动切换到本地免费模型重试，
+        缺省调用无需改代码即可继续工作。积分恢复后 30 分钟内自动切回主模型。
+      </div>
+    </div>
+    <div id="autoFallbackStatus" style="margin-top:8px"></div>
+    <div style="margin-top:12px;display:flex;gap:8px">
+      <button class="ghost" onclick="loadAutoFallback()">刷新状态</button>
+      <button class="ghost" onclick="resetAutoFallback()">重置（恢复主模型探测）</button>
+    </div>
+  </div>
+  <div class="card">
     <div class="card-title">API 端点说明</div>
     <div id="apiDocs"></div>
   </div>
@@ -3348,6 +3597,50 @@ async function saveDefaultModel() {
   }
 }
 
+// ===== 自动兜底切换 =====
+async function loadAutoFallback() {
+  const el = document.getElementById('autoFallbackStatus');
+  try {
+    const r = await fetch(API + '/api/auto-fallback');
+    const d = await r.json();
+    const health = d.health || {};
+    const names = Object.keys(health);
+    let html = `<div style="font-size:12px;line-height:1.8">
+      <div>兜底模型：<code>${d.fallback_model}</code></div>
+      <div>当前默认模型：<code>${d.default_model}</code></div>`;
+    if (names.length === 0) {
+      html += `<div style="color:var(--green)">✓ 所有模型正常，未触发兜底</div>`;
+    } else {
+      names.forEach(n => {
+        const h = health[n];
+        const ago = Math.round((Date.now()/1000 - (h.since||0)));
+        const mm = Math.floor(ago/60);
+        html += `<div style="color:var(--orange,#f59e0b)">⚠ ${n} 积分耗尽（${mm}分钟前），已切本地兜底</div>`;
+      });
+    }
+    html += `</div>`;
+    el.innerHTML = html;
+  } catch(e) {
+    el.innerHTML = `<div style="color:var(--red);font-size:12px">加载失败: ${e.message}</div>`;
+  }
+}
+
+async function resetAutoFallback() {
+  const el = document.getElementById('autoFallbackStatus');
+  try {
+    const r = await fetch(API + '/api/auto-fallback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'reset' })
+    });
+    const d = await r.json();
+    el.innerHTML = `<div style="color:var(--green);font-size:12px">✓ ${d.message || '已重置'}</div>`;
+    setTimeout(loadAutoFallback, 500);
+  } catch(e) {
+    el.innerHTML = `<div style="color:var(--red);font-size:12px">重置失败: ${e.message}</div>`;
+  }
+}
+
 // ===== 模型 =====
 async function loadModels() {
   try {
@@ -3570,6 +3863,9 @@ loadStatus();
 loadModels();
 // 延迟加载默认模型，确保modelCache已填充
 setTimeout(loadDefaultModel, 1000);
+// 加载自动兜底状态，并每 30 秒刷新
+setTimeout(loadAutoFallback, 1200);
+setInterval(loadAutoFallback, 30000);
 // 每 30 秒自动刷新模型列表，TeleAgent 新增配置后自动同步到面板
 setInterval(loadModels, 30000);
 setInterval(loadStatus, 5000);
