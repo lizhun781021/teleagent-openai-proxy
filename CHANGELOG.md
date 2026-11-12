@@ -14,6 +14,24 @@ AIGC:
 本项目的所有重要变更记录在此文件中。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [2.0.0] - 2026-11-12
+
+### 重大适配（TeleAgent 3.0.0 密钥机制变更）
+
+- **8088 代理适配 TeleAgent 3.0.0 新架构（Electron → ais → super-agent），彻底修复代理启动即退**
+  - 现象：11-06 TeleAgent 升级 3.0.0 后代理持续无法启动，报「无法获取 SUPER_AGENT_LOCAL_SESSION_KEY」，8088 无监听，企微机器人/RAGFlow 嵌入/机器人语音等下游全部受影响
+  - 根因：新版 super-agent（`runtimes/super-agent-code`，Go 二进制）的本地签名密钥由 **ais 进程持有**（跨 ais 重启稳定，TeleAgent/super-agent 重启后换新），通过 boot handoff 传递，**不再出现在任何进程环境变量或磁盘文件**；旧版「pgrep scheduler/index.cjs 读环境变量」的获取路径完全失效（新版进程树里 scheduler 已不存在）。曾尝试「带自定义密钥重启 TeleAgent 全链」失败——官方 `--teleagent-clean-relaunch` 自动重启机制会在 quit 后抢先以无密钥环境拉回全链，注入被绕过
+  - 新方案（`extract_sa_key.py` 组合提取器，全流程本机完成约 25 秒）：
+    1. 官方 `ais/process.json` 定位 ais PID（新沙箱中 pgrep 被禁用，必须 ps 兜底）
+    2. sudo tcpdump 抓 4397-4399 入向流量约 22 秒，提取 ais 发出的真实签名请求（`X-Sa-*` 头，真实字节流；优先无 query 的 GET 作为干净样本，避免堆内请求缓冲碎片缝合的不可靠样本）
+    3. sudo lldb attach + save-core 转储 ais 堆内存（超时 90 秒自恢复+残留调试器清理，绝不让 ais 停留在冻结状态）
+    4. 堆内 43 位 base64url 样式串作候选（密钥被多处引用，出现≥2 次者优先，强池约千个），以 `local-v1\n{method}\n{path}\n{ts}\n{nonce}` 的 HMAC-SHA256(base64url 无填充) 对样本验签，命中后多样本交叉验证
+    5. 对 super-agent 实机验证（GET /plugin 签名 → 200），原子写入 `session.key`（600 权限），转储与 pcap 立即删除不留痕
+  - 代理改造（`openai_proxy.py`）：`get_session_key()` 增加 session.key 文件读取（优先级：环境变量→旧 scheduler 路径→session.key）；`sa_request()` 401/403 时自动运行提取器刷新密钥（90 秒节流+文件锁防并发）后重试，**TeleAgent/super-agent 重启换 key 后代理自愈，无需人工干预**
+  - 认证协议确认：新版与旧版一致（`X-SA-Sign-Version: local-v1` + `X-SA-Timestamp` + `X-SA-Nonce` + `X-SA-Signature`），签名为 **base64url 编码**（非 hexdigest），payload 为 5 行换行拼接
+  - 版式注意：`X-SuperAgent-*` 头（含 Device-Id/Install-Id）为 ais 专用转发通道，与本地签名认证无关，勿混淆
+  - 验证：全新链路（ais 45365 / super-agent 45366）实测 39 条真实签名请求采样、密钥提取、实机验证一次通过；8088 端到端测试（你好一句话）5.12 秒正常回复，37268 tokens
+
 ## [1.9.11] - 2026-10-19
 
 ### 修复

@@ -7,3 +7,8 @@ __pycache__/
 .venv/
 venv/
 logs/
+
+# 敏感：本地签名密钥，不入库
+session.key
+found_key.txt
+*.bak.*
